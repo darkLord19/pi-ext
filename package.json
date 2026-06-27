@@ -1,0 +1,14 @@
+{
+  "name": "pi-ext",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Monorepo of pi coding agent extensions — subagents, goal-mode, plan-mode and more",
+  "keywords": ["pi-package", "pi-extensions", "ai-agent"],
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "clean": "rm -rf packages/*/node_modules node_modules"
+  },
+  "license": "MIT"
+}
