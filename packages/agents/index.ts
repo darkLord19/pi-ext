@@ -1,1523 +1,1405 @@
 /**
- * Agent Extension — Delegate tasks to specialized agents
+ * pi Sub-agent Extension
  *
- * Spawns a separate `pi` process for each agent invocation,
- * giving it an isolated context window. Agents are defined as
- * markdown files with YAML frontmatter in:
- *   ~/.pi/agent/agents/*.md        (user-level)
- *   .pi/agents/*.md                (project-level)
+ * Custom sub-agent system for pi. Provides four agent types with model tiering
+ * and three spawn/control tools.
  *
- * Modes:
- *   - Single:   { agent, task }                        — one agent, one task
- *   - Parallel: { tasks: [{ agent, task }, ...] }      — concurrent agents
- *   - Chain:    { chain: [{ agent, task }, ...] }      — sequential, {previous} placeholder
- *   - Dispatch: { task } or { description }            — auto-picks the right agent
+ * Agent types:
+ *   - explore:          Fast read-only code search (deepseek-v4-flash)
+ *   - implementor:      Task implementation with model tiering and self-review
+ *   - reviewer:         Code review using explorer sub-agents per dimension (minimax-m3)
+ *   - general-purpose:  All-purpose agent for research, data manipulation, etc.
  *
- * To install:  pi install ./packages/agents
- * Or symlink:  ln -sf "$PWD/packages/agents" ~/.pi/agent/extensions/agents
+ * Tools:
+ *   - Agent              — Spawn a subagent (single / parallel / background)
+ *   - get_subagent_result — Check or retrieve background agent results
+ *   - steer_subagent     — Send a steering message to a running agent
+ *
+ * Commands:
+ *   /agents               — Interactive agent type selector (navigate, select, view/edit/toggle)
+ *   /agents status        — Text overview
+ *   /agents running       — List running background agents
+ *   /agents view <id>     — View an agent's conversation in the widget
+ *   /agents stop <id>     — Stop a running agent
+ *   /agents enable <type> — Enable an agent type
+ *   /agents disable <type> — Disable an agent type
+ *   /agents edit <type>   — Edit an agent's system prompt
+ *   /agents prompt <type> — View an agent's system prompt
+ *   /agents back          — Clear agent widget
  */
 
-import { spawn } from "node:child_process";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { Text } from '@earendil-works/pi-tui'
+import { type ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import { StringEnum } from '@earendil-works/pi-ai'
+import { Type } from 'typebox'
+import type { AgentRecord, ComplexityLevel, AgentTypeName } from './types.ts'
+import { AGENT_CONFIGS, getAgentConfig, formatAgentList } from './agents.ts'
 import {
-  CONFIG_DIR_NAME,
-  type ExtensionAPI,
-  getAgentDir,
-  getMarkdownTheme,
-  withFileMutationQueue,
-  type RegisteredCommand,
-} from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
-import {
-  type AgentConfig,
-  type AgentScope,
-  discoverAgents,
-  formatAgentList,
-} from "./agents.ts";
+  runSingleAgent,
+  mapWithConcurrencyLimit,
+  truncateOutput,
+  isFailedResult,
+  getResultOutput,
+} from './runner.ts'
 
-// ── Constants ──────────────────────────────────────────────
-const MAX_PARALLEL_TASKS = 16;
-const COLLAPSED_ITEM_COUNT = 10;
-const PER_TASK_OUTPUT_CAP = 50 * 1024;
+const MAX_PARALLEL_TASKS = 8
 
-// ── Agent Dispatch Logic ───────────────────────────────────
-// Maps task keywords to agent names so the LLM can auto-dispatch.
-const DISPATCH_KEYWORDS: Record<string, string[]> = {
-  scout: [
-    "explore", "investigate", "recon", "find", "search", "lookup",
-    "discover", "survey", "examine", "inspect", "scan", "navigate",
-  ],
-  planner: [
-    "plan", "design", "architecture", "strategy", "approach",
-    "break down", "steps", "roadmap", "outline",
-  ],
-  reviewer: [
-    "review", "audit", "inspect quality", "check for bugs",
-    "security review", "code quality", "verify",
-  ],
-  worker: [
-    "implement", "build", "create", "write", "modify", "fix",
-    "add feature", "refactor", "update", "change", "develop",
-  ],
-};
+// ===== Module-level state =====
+const backgroundAgents = new Map<string, AgentRecord>()
+const disabledAgentTypes = new Set<string>()
+let uiRef: {
+  setStatus: (key: string, text: string) => void
+  setWidget: (key: string, lines: string[]) => void
+  notify: (msg: string, type: 'info' | 'error' | 'warn') => void
+} | null = null
 
-function dispatchAgent(
-  task: string,
-  agents: AgentConfig[],
-): AgentConfig | null {
-  const lower = task.toLowerCase();
-
-  // Score each agent by keyword matches
-  let best: AgentConfig | null = null;
-  let bestScore = 0;
-
-  for (const agent of agents) {
-    const keywords = DISPATCH_KEYWORDS[agent.name];
-    if (!keywords) continue;
-
-    let score = 0;
-    for (const kw of keywords) {
-      if (lower.includes(kw)) score += 1;
-    }
-    // Boost if agent description matches
-    if (lower.includes(agent.name)) score += 2;
-
-    if (score > bestScore) {
-      bestScore = score;
-      best = agent;
-    }
-  }
-
-  // Fallback: return first general-purpose agent
-  if (!best) {
-    best =
-      agents.find((a) => a.name === "worker") ??
-      agents.find((a) => a.name === "scout") ??
-      agents[0] ??
-      null;
-  }
-
-  return best;
+let nextId = 1
+function generateId(type: string): string {
+  return `${type}#${nextId++}`
 }
 
-// ── Helpers ────────────────────────────────────────────────
+// ===== UI sync helpers =====
+function getStatusLine(): string {
+  const running = Array.from(backgroundAgents.values()).filter(
+    (r) => r.status === 'running',
+  )
+  if (running.length === 0) return ''
+  const ids = running.map((r) => r.id).join(', ')
+  return `agents: ${running.length} running [${ids}]`
+}
+
+function getWidgetLines(): string[] {
+  const lines: string[] = []
+  const agents = Array.from(backgroundAgents.values())
+
+  // Running agents first
+  const running = agents.filter((r) => r.status === 'running')
+  const recent = agents
+    .filter((r) => r.status !== 'running')
+    .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+    .slice(0, 3)
+
+  if (running.length > 0) {
+    lines.push('── Running ──')
+    for (const r of running) {
+      const elapsed = Math.round((Date.now() - r.startedAt) / 1000)
+      lines.push(`  ⏳ ${r.id} — ${r.description} — ${elapsed}s`)
+    }
+  }
+
+  if (recent.length > 0) {
+    lines.push('── Recent ──')
+    for (const r of recent) {
+      const icon =
+        r.status === 'completed'
+          ? '✓'
+          : r.status === 'error'
+            ? '✗'
+            : '⚡'
+      lines.push(`  ${icon} ${r.id} — ${r.description}`)
+    }
+  }
+
+  if (running.length === 0) return []
+
+  lines.push('')
+  lines.push('/agents attach <id> to watch')
+
+  return lines
+}
+
+function syncAgentStatus() {
+  if (!uiRef) return
+  const status = getStatusLine()
+  const widget = getWidgetLines()
+  if (status) {
+    uiRef.setStatus('agents', status)
+  } else {
+    uiRef.setStatus('agents', '')
+  }
+  if (widget.length > 0) {
+    uiRef.setWidget('agents', widget)
+  } else {
+    uiRef.setWidget('agents', [])
+  }
+}
 
 function formatTokens(count: number): string {
-  if (count < 1000) return count.toString();
-  if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
-  if (count < 1_000_000) return `${Math.round(count / 1000)}k`;
-  return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count < 1000) return String(count)
+  if (count < 10000) return `${(count / 1000).toFixed(1)}k`
+  if (count < 1000000) return `${Math.round(count / 1000)}k`
+  return `${(count / 1000000).toFixed(1)}M`
 }
 
-function formatUsageStats(
-  usage: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    cost: number;
-    contextTokens?: number;
-    turns?: number;
-  },
-  model?: string,
-): string {
-  const parts: string[] = [];
-  if (usage.turns)
-    parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
-  if (usage.input) parts.push(`↑${formatTokens(usage.input)}`);
-  if (usage.output) parts.push(`↓${formatTokens(usage.output)}`);
-  if (usage.cacheRead) parts.push(`R${formatTokens(usage.cacheRead)}`);
-  if (usage.cacheWrite) parts.push(`W${formatTokens(usage.cacheWrite)}`);
-  if (usage.cost) parts.push(`$${usage.cost.toFixed(4)}`);
-  if (usage.contextTokens && usage.contextTokens > 0)
-    parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
-  if (model) parts.push(model);
-  return parts.join(" ");
+function formatUsageStats(usage: {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  cost: number
+  turns: number
+}): string {
+  const parts: string[] = []
+  if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? 's' : ''}`)
+  if (usage.input) parts.push(`↑${formatTokens(usage.input)}`)
+  if (usage.output) parts.push(`↓${formatTokens(usage.output)}`)
+  if (usage.cost) parts.push(`$${usage.cost.toFixed(4)}`)
+  return parts.join(' ')
 }
 
 function formatToolCall(
   toolName: string,
   args: Record<string, unknown>,
-  themeFg: (color: string, text: string) => string,
+  themeFg: (color: any, text: string) => string,
 ): string {
-  const shortenPath = (p: string) => {
-    const home = os.homedir();
-    return p.startsWith(home) ? `~${p.slice(home.length)}` : p;
-  };
-
   switch (toolName) {
-    case "bash": {
-      const command = (args.command as string) || "...";
-      const preview =
-        command.length > 60 ? `${command.slice(0, 60)}...` : command;
-      return themeFg("muted", "$ ") + themeFg("toolOutput", preview);
+    case 'bash': {
+      const command = (args.command as string) || '...'
+      const preview = command.length > 60 ? `${command.slice(0, 60)}...` : command
+      return themeFg('muted', '$ ') + themeFg('toolOutput', preview)
     }
-    case "read": {
-      const rawPath = (args.file_path || args.path || "...") as string;
-      const filePath = shortenPath(rawPath);
-      const offset = args.offset as number | undefined;
-      const limit = args.limit as number | undefined;
-      let text = themeFg("accent", filePath);
+    case 'read': {
+      const filePath = (args.path || args.file_path || '...') as string
+      const offset = args.offset as number | undefined
+      const limit = args.limit as number | undefined
+      let text = themeFg('accent', filePath)
       if (offset !== undefined || limit !== undefined) {
-        const startLine = offset ?? 1;
-        const endLine =
-          limit !== undefined ? startLine + limit - 1 : "";
-        text += themeFg(
-          "warning",
-          `:${startLine}${endLine ? `-${endLine}` : ""}`,
-        );
+        const startLine = offset ?? 1
+        const endLine = limit !== undefined ? startLine + limit - 1 : ''
+        text += themeFg('warning', `:${startLine}${endLine ? `-${endLine}` : ''}`)
       }
-      return themeFg("muted", "read ") + text;
+      return themeFg('muted', 'read ') + text
     }
-    case "write": {
-      const rawPath = (args.file_path || args.path || "...") as string;
-      const filePath = shortenPath(rawPath);
-      const content = (args.content || "") as string;
-      const lines = content.split("\n").length;
-      let text =
-        themeFg("muted", "write ") + themeFg("accent", filePath);
-      if (lines > 1) text += themeFg("dim", ` (${lines} lines)`);
-      return text;
+    case 'write': {
+      const filePath = (args.path || args.file_path || '...') as string
+      const content = (args.content || '') as string
+      const lines = content.split('\n').length
+      let text = themeFg('muted', 'write ') + themeFg('accent', filePath)
+      if (lines > 1) text += themeFg('dim', ` (${lines} lines)`)
+      return text
     }
-    case "edit": {
-      const rawPath = (args.file_path || args.path || "...") as string;
-      return (
-        themeFg("muted", "edit ") + themeFg("accent", shortenPath(rawPath))
-      );
+    case 'edit': {
+      const filePath = (args.path || args.file_path || '...') as string
+      return themeFg('muted', 'edit ') + themeFg('accent', filePath)
+    }
+    case 'grep': {
+      const pattern = (args.pattern || '') as string
+      return themeFg('muted', 'grep ') + themeFg('accent', `/${pattern}/`)
+    }
+    case 'find': {
+      const pattern = (args.pattern || '*') as string
+      return themeFg('muted', 'find ') + themeFg('accent', pattern)
     }
     default: {
-      const argsStr = JSON.stringify(args);
-      const preview =
-        argsStr.length > 50 ? `${argsStr.slice(0, 50)}...` : argsStr;
-      return themeFg("accent", toolName) + themeFg("dim", ` ${preview}`);
+      const argsStr = JSON.stringify(args)
+      const preview = argsStr.length > 50 ? `${argsStr.slice(0, 50)}...` : argsStr
+      return themeFg('accent', toolName) + themeFg('dim', ` ${preview}`)
     }
   }
-}
-
-interface UsageStats {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-  contextTokens: number;
-  turns: number;
-}
-
-interface SingleResult {
-  agent: string;
-  agentSource: "user" | "project" | "unknown";
-  task: string;
-  exitCode: number;
-  messages: Message[];
-  stderr: string;
-  usage: UsageStats;
-  model?: string;
-  stopReason?: string;
-  errorMessage?: string;
-  step?: number;
-}
-
-interface AgentsDetails {
-  mode: "single" | "parallel" | "chain" | "dispatch";
-  agentScope: AgentScope;
-  projectAgentsDir: string | null;
-  results: SingleResult[];
-}
-
-function getFinalOutput(messages: Message[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role === "assistant") {
-      for (const part of msg.content) {
-        if (part.type === "text") return part.text;
-      }
-    }
-  }
-  return "";
-}
-
-function isFailedResult(result: SingleResult): boolean {
-  return (
-    result.exitCode !== 0 ||
-    result.stopReason === "error" ||
-    result.stopReason === "aborted"
-  );
-}
-
-function getResultOutput(result: SingleResult): string {
-  if (isFailedResult(result)) {
-    return (
-      result.errorMessage ||
-      result.stderr ||
-      getFinalOutput(result.messages) ||
-      "(no output)"
-    );
-  }
-  return getFinalOutput(result.messages) || "(no output)";
-}
-
-function truncateParallelOutput(output: string): string {
-  const byteLength = Buffer.byteLength(output, "utf8");
-  if (byteLength <= PER_TASK_OUTPUT_CAP) return output;
-
-  let truncated = output.slice(0, PER_TASK_OUTPUT_CAP);
-  while (Buffer.byteLength(truncated, "utf8") > PER_TASK_OUTPUT_CAP) {
-    truncated = truncated.slice(0, -1);
-  }
-  return `${truncated}\n\n[Output truncated: ${byteLength - Buffer.byteLength(truncated, "utf8")} bytes omitted. Full output preserved in tool details.]`;
 }
 
 type DisplayItem =
-  | { type: "text"; text: string }
-  | {
-      type: "toolCall";
-      name: string;
-      args: Record<string, any>;
-    };
+  | { type: 'text'; text: string }
+  | { type: 'toolCall'; name: string; args: Record<string, any> }
 
-function getDisplayItems(messages: Message[]): DisplayItem[] {
-  const items: DisplayItem[] = [];
+function getDisplayItems(messages: any[]): DisplayItem[] {
+  const items: DisplayItem[] = []
   for (const msg of messages) {
-    if (msg.role === "assistant") {
+    if (msg.role === 'assistant') {
       for (const part of msg.content) {
-        if (part.type === "text")
-          items.push({ type: "text", text: part.text });
-        else if (part.type === "toolCall")
-          items.push({
-            type: "toolCall",
-            name: part.name,
-            args: part.arguments,
-          });
+        if (part.type === 'text') items.push({ type: 'text', text: part.text })
+        else if (part.type === 'toolCall')
+          items.push({ type: 'toolCall', name: part.name, args: part.arguments })
       }
     }
   }
-  return items;
+  return items
 }
 
-/** Run all items in parallel with no artificial concurrency limit. */
-async function runAllInParallel<TIn, TOut>(
-  items: TIn[],
-  fn: (item: TIn, index: number) => Promise<TOut>,
-): Promise<TOut[]> {
-  return Promise.all(items.map((item, i) => fn(item, i)));
-}
-
-async function writePromptToTempFile(
-  agentName: string,
-  prompt: string,
-): Promise<{ dir: string; filePath: string }> {
-  const tmpDir = await fs.promises.mkdtemp(
-    path.join(os.tmpdir(), "pi-agent-"),
-  );
-  const safeName = agentName.replace(/[^\w.-]+/g, "_");
-  const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
-  await withFileMutationQueue(filePath, async () => {
-    await fs.promises.writeFile(filePath, prompt, {
-      encoding: "utf-8",
-      mode: 0o600,
-    });
-  });
-  return { dir: tmpDir, filePath };
-}
-
-function getPiInvocation(
-  args: string[],
-): { command: string; args: string[] } {
-  const currentScript = process.argv[1];
-  const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
-  if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
-    return { command: process.execPath, args: [currentScript, ...args] };
-  }
-
-  const execName = path.basename(process.execPath).toLowerCase();
-  const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
-  if (!isGenericRuntime) {
-    return { command: process.execPath, args };
-  }
-
-  return { command: "pi", args };
-}
-
-type OnUpdateCallback = (
-  partial: AgentToolResult<AgentsDetails>,
-) => void;
-
-async function runSingleAgent(
-  defaultCwd: string,
-  agents: AgentConfig[],
-  agentName: string,
+// ===== Agent background spawn helper =====
+function spawnBackgroundAgent(
+  cwd: string,
+  agentName: AgentTypeName,
   task: string,
-  cwd: string | undefined,
-  step: number | undefined,
-  signal: AbortSignal | undefined,
-  onUpdate: OnUpdateCallback | undefined,
-  makeDetails: (results: SingleResult[]) => AgentsDetails,
-): Promise<SingleResult> {
-  const agent = agents.find((a) => a.name === agentName);
+  options: {
+    complexity?: ComplexityLevel
+    model?: string
+    maxTurns?: number
+    signal?: AbortSignal
+  } = {},
+): string {
+  const config = getAgentConfig(agentName)
+  const id = generateId(agentName)
 
-  if (!agent) {
-    const available =
-      agents.map((a) => `"${a.name}"`).join(", ") || "none";
-    return {
-      agent: agentName,
-      agentSource: "unknown",
-      task,
-      exitCode: 1,
-      messages: [],
-      stderr: `Unknown agent: "${agentName}". Available agents: ${available}.`,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: 0,
-        contextTokens: 0,
-        turns: 0,
-      },
-      step,
-    };
-  }
-
-  const args: string[] = ["--mode", "json", "-p", "--no-session"];
-  if (agent.model) args.push("--model", agent.model);
-  if (agent.tools && agent.tools.length > 0)
-    args.push("--tools", agent.tools.join(","));
-
-  let tmpPromptDir: string | null = null;
-  let tmpPromptPath: string | null = null;
-
-  const currentResult: SingleResult = {
-    agent: agentName,
-    agentSource: agent.source,
+  const record: AgentRecord = {
+    id,
+    type: agentName,
+    description: config?.displayName ?? agentName,
     task,
-    exitCode: 0,
+    status: 'running',
+    startedAt: Date.now(),
     messages: [],
-    stderr: "",
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      cost: 0,
-      contextTokens: 0,
-      turns: 0,
-    },
-    model: agent.model,
-    step,
-  };
-
-  const emitUpdate = () => {
-    if (onUpdate) {
-      onUpdate({
-        content: [
-          {
-            type: "text",
-            text:
-              getFinalOutput(currentResult.messages) || "(running...)",
-          },
-        ],
-        details: makeDetails([currentResult]),
-      });
-    }
-  };
-
-  try {
-    if (agent.systemPrompt.trim()) {
-      const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
-      tmpPromptDir = tmp.dir;
-      tmpPromptPath = tmp.filePath;
-      args.push("--append-system-prompt", tmpPromptPath);
-    }
-
-    args.push(`Task: ${task}`);
-    let wasAborted = false;
-
-    const exitCode = await new Promise<number>((resolve) => {
-      const invocation = getPiInvocation(args);
-      const proc = spawn(invocation.command, invocation.args, {
-        cwd: cwd ?? defaultCwd,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let buffer = "";
-
-      const processLine = (line: string) => {
-        if (!line.trim()) return;
-        let event: any;
-        try {
-          event = JSON.parse(line);
-        } catch {
-          return;
-        }
-
-        if (event.type === "message_end" && event.message) {
-          const msg = event.message as Message;
-          currentResult.messages.push(msg);
-
-          if (msg.role === "assistant") {
-            currentResult.usage.turns++;
-            const usage = msg.usage;
-            if (usage) {
-              currentResult.usage.input += usage.input || 0;
-              currentResult.usage.output += usage.output || 0;
-              currentResult.usage.cacheRead += usage.cacheRead || 0;
-              currentResult.usage.cacheWrite += usage.cacheWrite || 0;
-              currentResult.usage.cost += usage.cost?.total || 0;
-              currentResult.usage.contextTokens = usage.totalTokens || 0;
-            }
-            if (!currentResult.model && msg.model)
-              currentResult.model = msg.model;
-            if (msg.stopReason) currentResult.stopReason = msg.stopReason;
-            if (msg.errorMessage)
-              currentResult.errorMessage = msg.errorMessage;
-          }
-          emitUpdate();
-        }
-
-        if (event.type === "tool_result_end" && event.message) {
-          currentResult.messages.push(event.message as Message);
-          emitUpdate();
-        }
-      };
-
-      proc.stdout.on("data", (data) => {
-        buffer += data.toString();
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-        for (const line of lines) processLine(line);
-      });
-
-      proc.stderr.on("data", (data) => {
-        currentResult.stderr += data.toString();
-      });
-
-      proc.on("close", (code) => {
-        if (buffer.trim()) processLine(buffer);
-        resolve(code ?? 0);
-      });
-
-      proc.on("error", () => resolve(1));
-
-      if (signal) {
-        const killProc = () => {
-          wasAborted = true;
-          proc.kill("SIGTERM");
-          setTimeout(() => {
-            if (!proc.killed) proc.kill("SIGKILL");
-          }, 5000);
-        };
-        if (signal.aborted) killProc();
-        else signal.addEventListener("abort", killProc, { once: true });
-      }
-    });
-
-    currentResult.exitCode = exitCode;
-    if (wasAborted) throw new Error("Agent was aborted");
-    return currentResult;
-  } finally {
-    if (tmpPromptPath)
-      try {
-        fs.unlinkSync(tmpPromptPath);
-      } catch {
-        /* ignore */
-      }
-    if (tmpPromptDir)
-      try {
-        fs.rmdirSync(tmpPromptDir);
-      } catch {
-        /* ignore */
-      }
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+    toolUses: 0,
+    turnCount: 0,
+    model: options.model || config?.model,
   }
+  backgroundAgents.set(id, record)
+  syncAgentStatus()
+
+  runSingleAgent(cwd, agentName, task, {
+    complexity: options.complexity,
+    model: options.model,
+    maxTurns: options.maxTurns,
+    signal: options.signal,
+    onUpdate: (updated) => {
+      backgroundAgents.set(id, { ...updated })
+    },
+  })
+    .then((result) => {
+      backgroundAgents.set(id, result)
+      syncAgentStatus()
+    })
+    .catch((err) => {
+      backgroundAgents.set(id, {
+        ...record,
+        status: 'error',
+        error: err.message,
+        completedAt: Date.now(),
+      })
+      syncAgentStatus()
+    })
+
+  return id
 }
 
-// ── Tool Schema ────────────────────────────────────────────
+// ===== Agent Type Schema =====
+const AgentTypeSchema = StringEnum(
+  ['explore', 'implementor', 'reviewer', 'general-purpose'] as const,
+  {
+    description: `Agent type to spawn. Types:\n${formatAgentList()}`,
+  },
+)
+
+const ComplexitySchema = StringEnum(
+  ['simple', 'medium', 'complex'] as const,
+  {
+    description:
+      'Task complexity for model selection (Implementor/Reviewer). simple=flash, medium=pro/kimi, complex=glm-5.2',
+  },
+)
 
 const TaskItem = Type.Object({
-  agent: Type.String({ description: "Name of the agent to invoke" }),
-  task: Type.String({ description: "Task to delegate to the agent" }),
-  cwd: Type.Optional(
-    Type.String({
-      description: "Working directory for the agent process",
-    }),
-  ),
-});
-
-const ChainItem = Type.Object({
-  agent: Type.String({ description: "Name of the agent to invoke" }),
-  task: Type.String({
-    description:
-      "Task with optional {previous} placeholder for prior output",
-  }),
-  cwd: Type.Optional(
-    Type.String({
-      description: "Working directory for the agent process",
-    }),
-  ),
-});
-
-const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
-  description:
-    'Which agent directories to use. Default: "user". Use "both" to include project-local agents.',
-  default: "user",
-});
+  agent: AgentTypeSchema,
+  task: Type.String({ description: 'Task to delegate to the agent' }),
+  complexity: Type.Optional(ComplexitySchema),
+  cwd: Type.Optional(Type.String({ description: 'Working directory' })),
+})
 
 const AgentParams = Type.Object({
-  // Single mode
-  agent: Type.Optional(
-    Type.String({ description: "Name of the agent to invoke (for single mode)" }),
-  ),
-  task: Type.Optional(
-    Type.String({ description: "Task to delegate (for single mode)" }),
-  ),
-  // Parallel mode
+  agent: Type.Optional(AgentTypeSchema),
+  task: Type.Optional(Type.String({ description: 'Task to delegate (for single mode)' })),
   tasks: Type.Optional(
     Type.Array(TaskItem, {
-      description:
-        "Multiple agents run in true parallel. Each gets an isolated process.",
+      description: 'Array of {agent, task} for parallel execution',
     }),
   ),
-  // Chain mode
-  chain: Type.Optional(
-    Type.Array(ChainItem, {
-      description:
-        "Sequential chain. Use {previous} to pass prior step output.",
-    }),
-  ),
-  // Dispatch mode — auto-picks the right agent
-  description: Type.Optional(
-    Type.String({
-      description:
-        "Describe what you need — the extension auto-selects the best agent (scout/planner/reviewer/worker).",
-    }),
-  ),
-  agentScope: Type.Optional(AgentScopeSchema),
-  confirmProjectAgents: Type.Optional(
+  complexity: Type.Optional(ComplexitySchema),
+  run_in_background: Type.Optional(
     Type.Boolean({
-      description:
-        "Prompt before running project-local agents. Default: true.",
-      default: true,
+      description: 'Run in background (returns agent ID for later retrieval)',
+      default: false,
     }),
   ),
-  cwd: Type.Optional(
-    Type.String({
-      description:
-        "Working directory for single-mode and dispatch agents.",
-    }),
+  model: Type.Optional(
+    Type.String({ description: 'Override model (e.g. opencode-go/deepseek-v4-pro)' }),
   ),
-});
+  max_turns: Type.Optional(
+    Type.Number({ description: 'Maximum turns before agent stops' }),
+  ),
+  cwd: Type.Optional(Type.String({ description: 'Working directory for the agent' })),
+})
 
-// ── Extension Entry ────────────────────────────────────────
+// ===== Agent names description =====
+function getAgentNamesDesc(): string {
+  return Object.keys(AGENT_CONFIGS).join(', ')
+}
 
+// ===== Main Extension =====
 export default function (pi: ExtensionAPI) {
-  // ── /agent command — list available agents ──
-  pi.registerCommand("agents", {
-    description: "List available agents and their capabilities",
-    handler: async (_args, ctx) => {
-      const discovery = discoverAgents(ctx.cwd, "user");
-      if (discovery.agents.length === 0) {
-        ctx.ui.notify("No agents found.", "warning");
-        return;
-      }
-      const list = discovery.agents
-        .map(
-          (a) =>
-            `${a.name} (${a.source})${a.model ? ` [${a.model}]` : ""}\n  ${a.description}`,
-        )
-        .join("\n\n");
-      ctx.ui.notify(`Available agents:\n\n${list}`, "info");
-    },
-  });
+  // Store UI reference from any command/tool handler for background updates
+  function captureUi(ctx: any) {
+    if (ctx?.ui) uiRef = ctx.ui
+  }
 
-  // ── agents tool — registered for the LLM ──
+  // ===== Agent argument completions =====
+  const AGENT_SUBCOMMANDS = ['status', 'running', 'view', 'attach', 'stop', 'enable', 'disable', 'edit', 'prompt', 'back'] as const
+
+  function getAgentIdCompletions(prefix: string): { value: string; label: string }[] | null {
+    const items = Array.from(backgroundAgents.values()).map((r) => ({
+      value: r.id,
+      label: `${r.id} — ${r.description} (${r.status})`,
+    }))
+    const filtered = items.filter((i) => i.value.startsWith(prefix))
+    return filtered.length > 0 ? filtered : null
+  }
+
+  function getAgentTypeCompletions(prefix: string): { value: string; label: string }[] | null {
+    const items = Object.entries(AGENT_CONFIGS).map(([name, cfg]) => ({
+      value: name,
+      label: `${name} — ${cfg.description.slice(0, 60)}`,
+    }))
+    const filtered = items.filter((i) => i.value.toLowerCase().startsWith(prefix.toLowerCase()))
+    return filtered.length > 0 ? filtered : null
+  }
+
+  // ===== Command: /agents =====
+  pi.registerCommand('agents', {
+    description: 'Manage subagents: list, view, enable/disable, edit prompts, stop, or show status.',
+    getArgumentCompletions: (prefix: string) => {
+      // Provide sub-command completion
+      const subPrefix = prefix.split(/\s+/)[0]
+      const subItems = AGENT_SUBCOMMANDS.filter((c) => c.startsWith(subPrefix)).map((c) => ({
+        value: c,
+        label: c,
+      }))
+      if (subItems.length > 0 && !AGENT_SUBCOMMANDS.includes(subPrefix as any)) {
+        return subItems
+      }
+
+      // After sub-command, provide type/ID completions
+      const parts = prefix.split(/\s+/)
+      if (parts.length === 1 && AGENT_SUBCOMMANDS.includes(parts[0] as any)) {
+        return undefined // generic
+      }
+      const cmd = parts[0]
+      const argPrefix = parts.slice(1).join(' ') || ''
+      if (cmd === 'view' || cmd === 'attach' || cmd === 'stop') {
+        return getAgentIdCompletions(argPrefix) ?? undefined
+      }
+      if (['enable', 'disable', 'edit', 'prompt'].includes(cmd)) {
+        return getAgentTypeCompletions(argPrefix) ?? undefined
+      }
+      return undefined
+    },
+    handler: async (args, ctx) => {
+      captureUi(ctx)
+      const parts = (args || '').trim().split(/\s+/)
+      const sub = parts[0]?.toLowerCase() || ''
+      const arg = parts.slice(1).join(' ')
+
+      switch (sub) {
+        // ===== /agents (no args) — interactive agent type selector =====
+        case '': {
+          const typeNames = Object.keys(AGENT_CONFIGS) as AgentTypeName[]
+
+          // Helper to build agent details text for popup
+          const buildDetailText = (name: AgentTypeName): string => {
+            const c = AGENT_CONFIGS[name]
+            if (!c) return ''
+            const modelInfo = c.modelForComplexity
+              ? `simple→${c.modelForComplexity.simple?.split('/').pop()}, medium→${c.modelForComplexity.medium?.split('/').pop()}, complex→${c.modelForComplexity.complex?.split('/').pop()}`
+              : c.model
+                ? c.model.split('/').pop()
+                : '(parent default)'
+            const running = Array.from(backgroundAgents.values()).filter(
+              (r) => r.type === name && r.status === 'running',
+            )
+            const lines = [
+              `=== ${name} ===`,
+              `Model: ${modelInfo}`,
+              `Status: ${disabledAgentTypes.has(name) ? 'Disabled' : 'Enabled'}`,
+              `Prompt: ${c.systemPrompt.split('\n').length} lines`,
+              '',
+              `Description: ${c.description}`,
+              '',
+            ]
+            if (running.length > 0) {
+              lines.push(`--- Running Instances (${running.length}) ---`)
+              for (const r of running) {
+                const elapsed = Math.round((Date.now() - r.startedAt) / 1000)
+                lines.push(`  ${r.id} — ${elapsed}s — ${r.task.slice(0, 100)}`)
+              }
+              lines.push('')
+              lines.push('Use /agents attach <id> to watch an agent\'s output')
+            } else {
+              lines.push('(no running instances)')
+            }
+            return lines.join('\n')
+          }
+
+          // Outer loop: agent type list
+          while (true) {
+            // --- Level 1: Agent type list ---
+            const choices = typeNames.map((name) => {
+              const cfg = AGENT_CONFIGS[name]
+              const disabled = disabledAgentTypes.has(name)
+              const modelInfo = cfg.modelForComplexity
+                ? `[simple→${cfg.modelForComplexity.simple?.split('/').pop()}]`
+                : cfg.model
+                  ? `[${cfg.model.split('/').pop()}]`
+                  : ''
+              const running = Array.from(backgroundAgents.values()).filter(
+                (r) => r.type === name && r.status === 'running',
+              ).length
+              const badge = running > 0 ? ` (${running} running)` : ''
+              return `${disabled ? '🔴' : '🟢'} ${name} ${modelInfo}${badge} — ${cfg.description.slice(0, 75)}`
+            })
+
+            const selected = await ctx.ui.select('Select agent type (ESC to exit):', choices)
+            if (!selected) break // ESC → exit interactive mode
+
+            const selectedName = typeNames.find((name) =>
+              selected.startsWith(`🟢 ${name}`) || selected.startsWith(`🔴 ${name}`),
+            )
+            if (!selectedName) continue
+
+            const cfg = AGENT_CONFIGS[selectedName]
+            if (!cfg) continue
+
+            // Inner loop: action menu for this agent
+            while (true) {
+              const disabled = disabledAgentTypes.has(selectedName)
+              const runningCount = Array.from(backgroundAgents.values()).filter(
+                (r) => r.type === selectedName && r.status === 'running',
+              ).length
+
+              const actionLabels: Record<string, string> = {}
+              actionLabels.view = `View ${selectedName} details`
+              if (runningCount > 0) {
+                actionLabels.attach = `Attach to running ${selectedName} agent`
+              }
+              actionLabels.toggle = `${disabled ? 'Enable' : 'Disable'} ${selectedName}`
+              actionLabels.edit = `Edit ${selectedName} system prompt`
+              actionLabels.prompt = `View ${selectedName} system prompt`
+              actionLabels.back = 'Back to agent list'
+
+              const actionChosen = await ctx.ui.select(
+                `Agent: ${selectedName} — choose action (ESC to go back):`,
+                Object.values(actionLabels),
+              )
+              if (!actionChosen) break // ESC → back to agent list
+
+              const actionKey =
+                Object.entries(actionLabels).find(
+                  ([, label]) => label === actionChosen,
+                )?.[0] || 'back'
+
+              if (actionKey === 'back') break // Back → agent list
+
+              // --- View (popup via editor) ---
+              if (actionKey === 'view') {
+                const text = buildDetailText(selectedName)
+                await ctx.ui.editor(`View: ${selectedName}`, text)
+                // user pressed ESC or saved (no-op)
+                continue
+              }
+
+              // --- Attach to running agent (popup via editor) ---
+              if (actionKey === 'attach') {
+                const running = Array.from(backgroundAgents.values()).filter(
+                  (r) => r.type === selectedName && r.status === 'running',
+                )
+                if (running.length === 1) {
+                  const r = running[0]
+                  const elapsed = Math.round((Date.now() - r.startedAt) / 1000)
+                  const lines = [
+                    `=== ${r.id} ===`,
+                    `Type: ${r.description} (${r.type})`,
+                    `Status: running (${elapsed}s)`,
+                    `Task: ${r.task}`,
+                    r.model ? `Model: ${r.model}` : '',
+                    `Turns: ${r.turnCount}, Tools: ${r.toolUses}`,
+                    '',
+                    '--- Latest Output ---',
+                    r.result || '(waiting for output...)',
+                    '',
+                    '--- Messages ---',
+                    ...r.messages.slice(-10).flatMap((m: any) => {
+                      if (m.role === 'assistant') {
+                        return ['', ...(m.content || []).map((p: any) => p.text || '').filter(Boolean)]
+                      }
+                      return []
+                    }),
+                  ]
+                  await ctx.ui.editor(`Agent: ${r.id}`, lines.filter(Boolean).join('\n'))
+                } else {
+                  // Multiple running — let user pick
+                  const ids = running.map((r) => {
+                    const el = Math.round((Date.now() - r.startedAt) / 1000)
+                    return { value: r.id, label: `${r.id} — ${el}s — ${r.task.slice(0, 60)}` }
+                  })
+                  const picked = await ctx.ui.select('Select running agent:', ids.map(i => i.label))
+                  if (picked) {
+                    const r = running.find((a) =>
+                      picked.startsWith(a.id),
+                    )
+                    if (r) {
+                      const elapsed2 = Math.round((Date.now() - r.startedAt) / 1000)
+                      const lines = [
+                        `=== ${r.id} ===`,
+                        `Type: ${r.description} (${r.type})`,
+                        `Status: running (${elapsed2}s)`,
+                        `Task: ${r.task}`,
+                        r.model ? `Model: ${r.model}` : '',
+                        `Turns: ${r.turnCount}, Tools: ${r.toolUses}`,
+                        '',
+                        '--- Latest Output ---',
+                        r.result || '(waiting for output...)',
+                        '',
+                        '--- Messages ---',
+                        ...r.messages.slice(-10).flatMap((m: any) => {
+                          if (m.role === 'assistant') {
+                            return ['', ...(m.content || []).map((p: any) => p.text || '').filter(Boolean)]
+                          }
+                          return []
+                        }),
+                      ]
+                      await ctx.ui.editor(`Agent: ${r.id}`, lines.filter(Boolean).join('\n'))
+                    }
+                  }
+                }
+                continue
+              }
+
+              // --- Toggle enable/disable ---
+              if (actionKey === 'toggle') {
+                if (disabledAgentTypes.has(selectedName)) {
+                  disabledAgentTypes.delete(selectedName)
+                  ctx.ui.notify(`✅ ${selectedName} enabled`, 'info')
+                } else {
+                  disabledAgentTypes.add(selectedName)
+                  ctx.ui.notify(`🔴 ${selectedName} disabled`, 'info')
+                }
+                syncAgentStatus()
+                continue
+              }
+
+              // --- View prompt (popup via editor) ---
+              if (actionKey === 'prompt') {
+                await ctx.ui.editor(
+                  `System prompt: ${selectedName}`,
+                  cfg.systemPrompt,
+                )
+                continue
+              }
+
+              // --- Edit prompt ---
+              if (actionKey === 'edit') {
+                const currentPrompt = cfg.systemPrompt
+                const newPrompt = await ctx.ui.editor(
+                  `Edit system prompt for ${selectedName}:`,
+                  currentPrompt,
+                )
+                if (
+                  newPrompt !== null &&
+                  newPrompt !== undefined &&
+                  newPrompt !== currentPrompt
+                ) {
+                  ;(AGENT_CONFIGS[selectedName] as any).systemPrompt = newPrompt
+                  ctx.ui.notify(`✅ ${selectedName} prompt updated (session only)`, 'info')
+                } else if (newPrompt !== null) {
+                  ctx.ui.notify('No changes made', 'info')
+                }
+                continue
+              }
+
+              continue
+            }
+            // End inner loop — back to agent list
+          }
+          // End outer loop — exited interactive mode
+          syncAgentStatus()
+          ctx.ui.notify('Exited agent browser', 'info')
+          return
+        }
+
+        // ===== /agents running — list running agents =====
+        case 'running': {
+          const running = Array.from(backgroundAgents.values()).filter(
+            (r) => r.status === 'running',
+          )
+          if (running.length === 0) {
+            ctx.ui.notify('No running agents', 'info')
+            ctx.ui.setWidget('agents', ['No running agents.'])
+            return
+          }
+
+          const lines: string[] = ['── Running Agents ──', '']
+          for (const r of running) {
+            const elapsed = Math.round((Date.now() - r.startedAt) / 1000)
+            lines.push(`  ${r.id}`)
+            lines.push(`    type: ${r.description} (${r.type})`)
+            lines.push(`    elapsed: ${elapsed}s`)
+            lines.push(`    task: ${r.task.slice(0, 120)}`)
+            lines.push('')
+          }
+          lines.push('Use /agents view <id> to see conversation')
+          lines.push('Use /agents stop <id> to stop an agent')
+          ctx.ui.setWidget('agents', lines)
+          ctx.ui.notify(
+            `${running.length} agent${running.length > 1 ? 's' : ''} running`,
+            'info',
+          )
+          return
+        }
+
+        // ===== /agents attach <id> — open agent output in editor popup =====
+        case 'attach': {
+          if (!arg) {
+            ctx.ui.notify('Usage: /agents attach <agent-id>', 'error')
+            return
+          }
+          const record = backgroundAgents.get(arg.trim())
+          if (!record) {
+            ctx.ui.notify(`No agent found: "${arg.trim()}"`, 'error')
+            return
+          }
+          const elapsed = Math.round((Date.now() - record.startedAt) / 1000)
+          const statusLabel = record.status === 'running' ? `running (${elapsed}s)` : record.status
+          const lines = [
+            `=== ${record.id} ===`,
+            `Type: ${record.description} (${record.type})`,
+            `Status: ${statusLabel}`,
+            `Task: ${record.task}`,
+            record.model ? `Model: ${record.model}` : '',
+            `Turns: ${record.turnCount}, Tools: ${record.toolUses}`,
+            formatUsageStats(record.usage) ? `Usage: ${formatUsageStats(record.usage)}` : '',
+            '',
+            '--- Latest Output ---',
+            record.result || '(no output yet)',
+            '',
+            '--- Messages ---',
+            ...record.messages.slice(-15).flatMap((m: any) => {
+              if (m.role === 'assistant') {
+                return ['', ...(m.content || []).map((p: any) => p.text || '').filter(Boolean)]
+              }
+              return []
+            }),
+            '',
+            record.status === 'completed' && record.result ? '--- Full Result ---' : '',
+            record.status === 'completed' && record.result ? record.result : '',
+            record.error ? `--- Error ---\n${record.error}` : '',
+          ].filter(Boolean)
+
+          await ctx.ui.editor(`Agent: ${record.id}`, lines.join('\n'))
+          return
+        }
+
+        // ===== /agents view <id> — show agent conversation =====
+        case 'view': {
+          if (!arg) {
+            ctx.ui.notify('Usage: /agents view <agent-id>', 'error')
+            return
+          }
+          const record = backgroundAgents.get(arg.trim())
+          if (!record) {
+            ctx.ui.notify(`No agent found: "${arg.trim()}"`, 'error')
+            return
+          }
+
+          const lines: string[] = [
+            `── Agent: ${record.id} ──`,
+            `Type: ${record.description} (${record.type})`,
+            `Status: ${record.status}`,
+            `Task: ${record.task}`,
+            record.model ? `Model: ${record.model}` : '',
+            `Turns: ${record.turnCount}, Tools: ${record.toolUses}`,
+            record.completedAt
+              ? `Duration: ${record.completedAt - record.startedAt}ms`
+              : `Elapsed: ${Math.round((Date.now() - record.startedAt) / 1000)}s`,
+            formatUsageStats(record.usage) ? `Usage: ${formatUsageStats(record.usage)}` : '',
+            '',
+          ].filter(Boolean)
+
+          if (record.messages.length > 0) {
+            lines.push('── Conversation ──')
+            lines.push('')
+            for (const msg of record.messages.slice(-20)) {
+              if (msg.role === 'assistant') {
+                for (const part of msg.content) {
+                  if (part.type === 'text' && part.text) {
+                    lines.push(
+                      ...part.text.split('\n').slice(0, 15).map((l: string) => `  ${l}`),
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          if (record.result) {
+            lines.push('')
+            lines.push('── Result ──')
+            lines.push(
+              ...record.result.split('\n').slice(0, 20).map((l: string) => `  ${l}`),
+            )
+          }
+
+          if (record.error) {
+            lines.push('')
+            lines.push('── Error ──')
+            lines.push(`  ${record.error}`)
+          }
+
+          ctx.ui.setWidget('agents', lines)
+          ctx.ui.notify(`Viewing agent: ${record.id}`, 'info')
+
+          // Show navigation hint
+          lines.push('')
+          lines.push('Use /agents back to return to main view')
+          return
+        }
+
+        // ===== /agents stop <id> =====
+        case 'stop': {
+          if (!arg) {
+            ctx.ui.notify('Usage: /agents stop <agent-id>', 'error')
+            return
+          }
+          const record = backgroundAgents.get(arg.trim())
+          if (!record) {
+            ctx.ui.notify(`No agent found: "${arg.trim()}"`, 'error')
+            return
+          }
+          if (record.status !== 'running') {
+            ctx.ui.notify(`Agent "${arg.trim()}" is not running`, 'error')
+            return
+          }
+
+          // Kill the process
+          if (record.process && !record.process.killed) {
+            try {
+              record.process.kill('SIGTERM')
+              setTimeout(() => {
+                if (record.process && !record.process.killed) record.process.kill('SIGKILL')
+              }, 3000)
+            } catch {
+              // ignore
+            }
+          }
+          record.status = 'aborted'
+          record.completedAt = Date.now()
+          syncAgentStatus()
+          ctx.ui.notify(`Agent ${arg.trim()} stopped`, 'warn')
+          return
+        }
+
+        // ===== /agents enable <type> =====
+        case 'enable': {
+          if (!arg) {
+            ctx.ui.notify(`Usage: /agents enable <type>\nTypes: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          const type = arg.trim()
+          if (!AGENT_CONFIGS[type as AgentTypeName]) {
+            ctx.ui.notify(`Unknown agent type: "${type}". Types: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          if (disabledAgentTypes.has(type)) {
+            disabledAgentTypes.delete(type)
+            syncAgentStatus()
+            ctx.ui.notify(`✅ ${type} enabled`, 'info')
+          } else {
+            ctx.ui.notify(`${type} is already enabled`, 'info')
+          }
+          return
+        }
+
+        // ===== /agents disable <type> =====
+        case 'disable': {
+          if (!arg) {
+            ctx.ui.notify(`Usage: /agents disable <type>\nTypes: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          const type = arg.trim()
+          if (!AGENT_CONFIGS[type as AgentTypeName]) {
+            ctx.ui.notify(`Unknown agent type: "${type}". Types: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          disabledAgentTypes.add(type)
+          syncAgentStatus()
+          ctx.ui.notify(`🔴 ${type} disabled`, 'warn')
+          return
+        }
+
+        // ===== /agents edit <type> — edit system prompt =====
+        case 'edit': {
+          if (!arg) {
+            ctx.ui.notify(`Usage: /agents edit <type>\nTypes: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          const type = arg.trim() as AgentTypeName
+          if (!AGENT_CONFIGS[type]) {
+            ctx.ui.notify(`Unknown agent type: "${arg.trim()}". Types: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          const cfg = AGENT_CONFIGS[type]
+          const currentPrompt = cfg.systemPrompt
+          const newPrompt = await ctx.ui.editor(
+            `Edit system prompt for ${type}:`,
+            currentPrompt,
+          )
+          if (newPrompt !== null && newPrompt !== undefined && newPrompt !== currentPrompt) {
+            ;(AGENT_CONFIGS[type] as any).systemPrompt = newPrompt
+            ctx.ui.notify(`✅ ${type} prompt updated (session only)`, 'info')
+            syncAgentStatus()
+          } else if (newPrompt !== null) {
+            ctx.ui.notify('No changes made', 'info')
+          }
+          return
+        }
+
+        // ===== /agents prompt <type> — show prompt =====
+        case 'prompt': {
+          if (!arg) {
+            ctx.ui.notify(`Usage: /agents prompt <type>\nTypes: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          const type = arg.trim() as AgentTypeName
+          const cfg = AGENT_CONFIGS[type]
+          if (!cfg) {
+            ctx.ui.notify(`Unknown agent type: "${arg.trim()}". Types: ${getAgentNamesDesc()}`, 'error')
+            return
+          }
+          const preview = cfg.systemPrompt.split('\n').slice(0, 30)
+          ctx.ui.setWidget('agents', [
+            `── ${type} System Prompt ──`,
+            '',
+            ...preview,
+            preview.length < cfg.systemPrompt.split('\n').length ? '... (truncated)' : '',
+          ].filter(Boolean))
+          ctx.ui.notify(`${type} prompt shown in widget`, 'info')
+          return
+        }
+
+        // ===== /agents back — return to main view =====
+        case 'back': {
+          syncAgentStatus()
+          ctx.ui.notify('Back to main view', 'info')
+          return
+        }
+
+        // ===== /agents <unknown> — show status + help =====
+        default:
+        case 'status': {
+          const now = Date.now()
+          const lines: string[] = [
+            '━━━ Agent Types ━━━',
+            '',
+          ]
+
+          for (const [name, config] of Object.entries(AGENT_CONFIGS)) {
+            const disabled = disabledAgentTypes.has(name)
+            const modelInfo = config.modelForComplexity
+              ? `models: simple→${config.modelForComplexity.simple?.split('/').pop()}, medium→${config.modelForComplexity.medium?.split('/').pop()}, complex→${config.modelForComplexity.complex?.split('/').pop()}`
+              : config.model
+                ? `model: ${config.model.split('/').pop()}`
+                : 'model: (parent default)'
+            lines.push(`  ${disabled ? '🔴' : '🟢'} ${name}`)
+            lines.push(`    ${modelInfo}`)
+            lines.push(`    ${config.description.slice(0, 120)}...`)
+            lines.push('')
+          }
+
+          // Show running background agents
+          const running = Array.from(backgroundAgents.values()).filter(
+            (r) => r.status === 'running',
+          )
+          if (running.length > 0) {
+            lines.push('━━━ Running Background Agents ━━━')
+            lines.push('')
+            for (const r of running) {
+              const elapsed = now - r.startedAt
+              lines.push(
+                `  ⏳ ${r.id} — ${r.description} (${r.type}) — ${Math.round(elapsed / 1000)}s elapsed`,
+              )
+              lines.push(`    task: ${r.task.slice(0, 100)}`)
+              lines.push('')
+            }
+          } else {
+            lines.push('━━━ Running Background Agents ━━━')
+            lines.push('  (none)')
+            lines.push('')
+          }
+
+          // Recent completed agents
+          const recent = Array.from(backgroundAgents.values())
+            .filter((r) => r.status !== 'running')
+            .sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+            .slice(0, 5)
+
+          if (recent.length > 0) {
+            lines.push('━━━ Recent Agents ━━━')
+            lines.push('')
+            for (const r of recent) {
+              const statusIcon =
+                r.status === 'completed'
+                  ? '✓'
+                  : r.status === 'error'
+                    ? '✗'
+                    : '⚡'
+              lines.push(
+                `  ${statusIcon} ${r.id} — ${r.description} (${r.type}) — ${r.status}`,
+              )
+            }
+            lines.push('')
+          }
+
+          lines.push('━━━ Sub-commands ━━━')
+          lines.push('  /agents              — Interactive type browser (navigate, select, view/edit/toggle)')
+          lines.push('  /agents status       — Text overview')
+          lines.push('  /agents running      — Show running agents')
+          lines.push('  /agents view <id>    — View agent conversation')
+          lines.push('  /agents stop <id>    — Stop a running agent')
+          lines.push('  /agents enable  <type> — Enable agent type')
+          lines.push('  /agents disable <type> — Disable agent type')
+          lines.push('  /agents edit   <type> — Edit agent system prompt')
+          lines.push('  /agents prompt <type> — View agent system prompt')
+          lines.push('  /agents back    — Clear agent widget')
+
+          ctx.ui.setWidget('agents', lines.slice(0, 16))
+          ctx.ui.notify(
+            `Agents: ${Object.keys(AGENT_CONFIGS).length} types, ${running.length} running, ${disabledAgentTypes.size} disabled`,
+            'info',
+          )
+          return
+        }
+      }
+    },
+  })
+
+  // ===== Tool: Agent =====
   pi.registerTool({
-    name: "agents",
-    label: "Agents",
+    name: 'Agent',
+    label: 'Agent',
     description: [
-      "Delegate work to specialized agents running in isolated pi processes.",
-      "MODES:",
-      "  Single:   { agent: \"scout\", task: \"...\" }",
-      "  Parallel: { tasks: [{ agent, task }, ...] } — true parallel, all agents spawn simultaneously",
-      "  Chain:    { chain: [{ agent, task }, ...] }  — sequential, use {previous} for prior output",
-      "  Dispatch: { description: \"...\" }           — auto-picks the best agent for the task",
-      "Available agents and their descriptions are listed below. Use the dispatch mode when you're not sure which agent to pick.",
-    ].join("\n"),
-    promptSnippet: "Delegate work to specialized agents (scout, planner, reviewer, worker)",
-    promptGuidelines: [
-      "Use the agents tool to delegate independent work to specialized sub-agents — this keeps your context focused.",
-      "For codebase exploration, dispatch a scout. For planning, dispatch a planner. For code review, dispatch a reviewer. For implementation, dispatch a worker.",
-      "Use parallel mode (tasks array) for truly independent sub-tasks that can run concurrently.",
-      "Use chain mode for multi-step workflows where each step depends on the previous one.",
-      "Use dispatch mode (description only) when you want the extension to auto-pick the right agent.",
-    ],
+      'Spawn a specialized sub-agent with an isolated context window.',
+      'Agent types: explore (code search), implementor (code changes), reviewer (code review), general-purpose (research/data).',
+      'Supports single mode (agent + task), parallel mode (tasks array), and background execution.',
+      'The reviewer uses explorer sub-agents internally for each review dimension.',
+      `Available types:\n${formatAgentList()}`,
+    ].join('\n'),
     parameters: AgentParams,
 
-    async execute(
-      _toolCallId,
-      params,
-      signal,
-      onUpdate,
-      ctx,
-    ) {
-      const agentScope: AgentScope = params.agentScope ?? "user";
-      const discovery = discoverAgents(ctx.cwd, agentScope);
-      const agents = discovery.agents;
-      const confirmProjectAgents = params.confirmProjectAgents ?? true;
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      captureUi(ctx)
 
-      // Determine mode
-      const hasChain = (params.chain?.length ?? 0) > 0;
-      const hasTasks = (params.tasks?.length ?? 0) > 0;
-      const hasSingle = Boolean(params.agent && params.task);
-      const hasDispatch = Boolean(
-        params.description && !params.agent && !params.task &&
-          !hasTasks && !hasChain,
-      );
-      // Also treat bare { task } without agent as dispatch
-      const hasDispatchBare = Boolean(
-        params.task && !params.agent && !hasTasks && !hasChain &&
-          !params.description,
-      );
+      const hasSingle = Boolean(params.agent && params.task)
+      const hasTasks = (params.tasks?.length ?? 0) > 0
+      const modeCount = Number(hasSingle) + Number(hasTasks)
 
-      const isDispatch = hasDispatch || hasDispatchBare;
-
-      const makeDetails =
-        (mode: "single" | "parallel" | "chain" | "dispatch") =>
-        (results: SingleResult[]): AgentsDetails => ({
-          mode,
-          agentScope,
-          projectAgentsDir: discovery.projectAgentsDir,
-          results,
-        });
-
-      if (!hasChain && !hasTasks && !hasSingle && !isDispatch) {
-        const available = formatAgentList(agents, 10);
-        const extra =
-          available.remaining > 0
-            ? `\n  ... and ${available.remaining} more`
-            : "";
+      if (modeCount !== 1) {
         return {
           content: [
             {
-              type: "text",
-              text: [
-                "Specify what you need. Modes:",
-                "",
-                "  agent: { agent: \"name\", task: \"...\" }       // single",
-                "  agent: { tasks: [{ agent, task }, ...] }     // parallel",
-                "  agent: { chain: [{ agent, task }, ...] }     // chain",
-                "  agent: { description: \"...\" }              // auto-dispatch",
-                "",
-                `Available agents: ${available.text}${extra}`,
-              ].join("\n"),
+              type: 'text',
+              text: 'Provide exactly one mode: either agent+task (single) or tasks[] (parallel).',
             },
           ],
-          details: makeDetails("single")([]),
-        };
-      }
-
-      // Confirm project-local agents
-      if (
-        (agentScope === "project" || agentScope === "both") &&
-        confirmProjectAgents &&
-        ctx.hasUI
-      ) {
-        const requestedAgentNames = new Set<string>();
-        if (params.chain)
-          for (const step of params.chain)
-            requestedAgentNames.add(step.agent);
-        if (params.tasks)
-          for (const t of params.tasks)
-            requestedAgentNames.add(t.agent);
-        if (params.agent) requestedAgentNames.add(params.agent);
-
-        const projectAgentsRequested = Array.from(requestedAgentNames)
-          .map((name) => agents.find((a) => a.name === name))
-          .filter((a): a is AgentConfig => a?.source === "project");
-
-        if (projectAgentsRequested.length > 0) {
-          const names = projectAgentsRequested.map((a) => a.name).join(", ");
-          const dir = discovery.projectAgentsDir ?? "(unknown)";
-          const ok = await ctx.ui.confirm(
-            "Run project-local agents?",
-            `Agents: ${names}\nSource: ${dir}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`,
-          );
-          if (!ok)
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: "Canceled: project-local agents not approved.",
-                },
-              ],
-              details: makeDetails(
-                hasChain
-                  ? "chain"
-                  : hasTasks
-                    ? "parallel"
-                    : isDispatch
-                      ? "dispatch"
-                      : "single",
-              )([]),
-            };
         }
       }
 
-      // ── Dispatch mode — auto-pick agent ──
-      if (isDispatch) {
-        const dispatchTask = params.description || params.task || "";
-        const picked = dispatchAgent(dispatchTask, agents);
-        if (!picked) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: "No agent available to handle this task. Define agents in ~/.pi/agent/agents/.",
-              },
-            ],
-            details: makeDetails("dispatch")([]),
-            isError: true,
-          };
-        }
-
-        const result = await runSingleAgent(
-          ctx.cwd,
-          agents,
-          picked.name,
-          dispatchTask,
-          params.cwd,
-          undefined,
-          signal,
-          onUpdate,
-          makeDetails("dispatch"),
-        );
-        const isError = isFailedResult(result);
-        if (isError) {
-          const errorMsg = getResultOutput(result);
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Agent ${picked.name} ${result.stopReason || "failed"}: ${errorMsg}`,
-              },
-            ],
-            details: makeDetails("dispatch")([result]),
-            isError: true,
-          };
-        }
+      if (hasTasks && params.tasks!.length > MAX_PARALLEL_TASKS) {
         return {
           content: [
             {
-              type: "text",
-              text:
-                getFinalOutput(result.messages) || "(no output)",
+              type: 'text',
+              text: `Too many parallel tasks (${params.tasks!.length}). Max is ${MAX_PARALLEL_TASKS}.`,
             },
           ],
-          details: makeDetails("dispatch")([result]),
-        };
+        }
       }
 
-      // ── Chain mode ──
-      if (params.chain && params.chain.length > 0) {
-        const results: SingleResult[] = [];
-        let previousOutput = "";
+      const runInBackground = params.run_in_background ?? false
 
-        for (let i = 0; i < params.chain.length; i++) {
-          const step = params.chain[i];
-          const taskWithContext = step.task.replace(
-            /\{previous\}/g,
-            previousOutput,
-          );
-
-          const chainUpdate: OnUpdateCallback | undefined = onUpdate
-            ? (partial) => {
-                const currentResult = partial.details?.results[0];
-                if (currentResult) {
-                  const allResults = [...results, currentResult];
-                  onUpdate({
-                    content: partial.content,
-                    details: makeDetails("chain")(allResults),
-                  });
-                }
-              }
-            : undefined;
-
-          const result = await runSingleAgent(
-            ctx.cwd,
-            agents,
-            step.agent,
-            taskWithContext,
-            step.cwd,
-            i + 1,
-            signal,
-            chainUpdate,
-            makeDetails("chain"),
-          );
-          results.push(result);
-
-          const err = isFailedResult(result);
-          if (err) {
-            const errorMsg = getResultOutput(result);
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: `Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`,
-                },
-              ],
-              details: makeDetails("chain")(results),
-              isError: true,
-            };
-          }
-          previousOutput = getFinalOutput(result.messages);
-        }
+      // Check disabled types
+      if (params.agent && disabledAgentTypes.has(params.agent)) {
         return {
           content: [
             {
-              type: "text",
-              text:
-                getFinalOutput(results[results.length - 1].messages) ||
-                "(no output)",
+              type: 'text',
+              text: `Agent type "${params.agent}" is disabled. Use /agents enable ${params.agent} to re-enable.`,
             },
           ],
-          details: makeDetails("chain")(results),
-        };
-      }
-
-      // ── Parallel mode — true parallel, all spawn simultaneously ──
-      if (params.tasks && params.tasks.length > 0) {
-        if (params.tasks.length > MAX_PARALLEL_TASKS)
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.`,
-              },
-            ],
-            details: makeDetails("parallel")([]),
-          };
-
-        // Shared results array for streaming updates
-        const allResults: SingleResult[] = new Array(params.tasks.length);
-        for (let i = 0; i < params.tasks.length; i++) {
-          allResults[i] = {
-            agent: params.tasks[i].agent,
-            agentSource: "unknown",
-            task: params.tasks[i].task,
-            exitCode: -1,
-            messages: [],
-            stderr: "",
-            usage: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              cost: 0,
-              contextTokens: 0,
-              turns: 0,
-            },
-          };
+          isError: true,
         }
-
-        const emitParallelUpdate = () => {
-          if (onUpdate) {
-            const running = allResults.filter(
-              (r) => r.exitCode === -1,
-            ).length;
-            const done = allResults.filter(
-              (r) => r.exitCode !== -1,
-            ).length;
-            onUpdate({
-              content: [
-                {
-                  type: "text",
-                  text: `Parallel: ${done}/${allResults.length} done, ${running} running...`,
-                },
-              ],
-              details: makeDetails("parallel")([...allResults]),
-            });
-          }
-        };
-
-        // Spawn ALL agents simultaneously — no artificial concurrency limit
-        const results = await runAllInParallel(
-          params.tasks,
-          async (t, index) => {
-            const result = await runSingleAgent(
-              ctx.cwd,
-              agents,
-              t.agent,
-              t.task,
-              t.cwd,
-              undefined,
-              signal,
-              (partial) => {
-                if (partial.details?.results[0]) {
-                  allResults[index] = partial.details.results[0];
-                  emitParallelUpdate();
-                }
-              },
-              makeDetails("parallel"),
-            );
-            allResults[index] = result;
-            emitParallelUpdate();
-            return result;
-          },
-        );
-
-        const successCount = results.filter(
-          (r) => !isFailedResult(r),
-        ).length;
-        const summaries = results.map((r) => {
-          const output = truncateParallelOutput(getResultOutput(r));
-          const status = isFailedResult(r)
-            ? `failed${r.stopReason && r.stopReason !== "end" ? ` (${r.stopReason})` : ""}`
-            : "completed";
-          return `### [${r.agent}] ${status}\n\n${output}`;
-        });
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`,
-            },
-          ],
-          details: makeDetails("parallel")(results),
-        };
       }
 
-      // ── Single mode ──
+      // Single mode
       if (params.agent && params.task) {
-        const result = await runSingleAgent(
-          ctx.cwd,
-          agents,
-          params.agent,
-          params.task,
-          params.cwd,
-          undefined,
-          signal,
-          onUpdate,
-          makeDetails("single"),
-        );
-        const isError = isFailedResult(result);
-        if (isError) {
-          const errorMsg = getResultOutput(result);
+        const agentName = params.agent as AgentTypeName
+        const config = getAgentConfig(agentName)
+        if (!config) {
+          return {
+            content: [{ type: 'text', text: `Unknown agent type: "${agentName}". Available: ${formatAgentList()}` }],
+          }
+        }
+
+        if (runInBackground) {
+          const id = spawnBackgroundAgent(ctx.cwd, agentName, params.task, {
+            complexity: params.complexity as ComplexityLevel | undefined,
+            model: params.model,
+            maxTurns: params.max_turns,
+            signal,
+          })
+
           return {
             content: [
               {
-                type: "text",
-                text: `Agent ${result.stopReason || "failed"}: ${errorMsg}`,
+                type: 'text',
+                text: `Agent "${agentName}" started in background (ID: ${id}). Use get_subagent_result to check status.`,
               },
             ],
-            details: makeDetails("single")([result]),
-            isError: true,
-          };
-        }
-        return {
-          content: [
-            {
-              type: "text",
-              text: getFinalOutput(result.messages) || "(no output)",
+            details: {
+              agentId: id,
+              type: agentName,
+              status: 'running',
             },
-          ],
-          details: makeDetails("single")([result]),
-        };
-      }
+          }
+        }
 
-      // Fallback
-      const available = formatAgentList(agents, 10);
-      const extra =
-        available.remaining > 0
-          ? `\n  ... and ${available.remaining} more`
-          : "";
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Specify agent and task. Available agents: ${available.text}${extra}`,
+        // Foreground single agent
+        const result = await runSingleAgent(ctx.cwd, agentName, params.task, {
+          complexity: params.complexity as ComplexityLevel | undefined,
+          model: params.model,
+          maxTurns: params.max_turns,
+          signal,
+          onUpdate: (record) => {
+            if (onUpdate) {
+              onUpdate({
+                content: [{ type: 'text', text: record.result || '(running...)' }],
+                details: { agentId: record.id, type: record.type, status: record.status },
+              })
+            }
           },
-        ],
-        details: makeDetails("single")([]),
-      };
-    },
+        })
 
-    // ── Custom TUI rendering ──
-    renderCall(args: Record<string, any>, theme: any, _context: any) {
-      const scope: AgentScope = args.agentScope ?? "user";
+        const isError = isFailedResult(result)
+        const output = getResultOutput(result)
 
-      // Dispatch mode
-      if (args.description || (args.task && !args.agent)) {
-        const desc = args.description || args.task || "";
-        const preview =
-          desc.length > 60 ? `${desc.slice(0, 60)}...` : desc;
-        let text =
-          theme.fg("toolTitle", theme.bold("agents ")) +
-          theme.fg("warning", "dispatch") +
-          theme.fg("muted", ` [${scope}]`);
-        text += `\n  ${theme.fg("dim", preview)}`;
-        return new Text(text, 0, 0);
-      }
-
-      if (args.chain && args.chain.length > 0) {
-        let text =
-          theme.fg("toolTitle", theme.bold("agents ")) +
-          theme.fg("accent", `chain (${args.chain.length} steps)`) +
-          theme.fg("muted", ` [${scope}]`);
-        for (let i = 0; i < Math.min(args.chain.length, 3); i++) {
-          const step = args.chain[i];
-          const cleanTask = step.task.replace(/\{previous\}/g, "").trim();
-          const preview =
-            cleanTask.length > 40
-              ? `${cleanTask.slice(0, 40)}...`
-              : cleanTask;
-          text +=
-            "\n  " +
-            theme.fg("muted", `${i + 1}.`) +
-            " " +
-            theme.fg("accent", step.agent) +
-            theme.fg("dim", ` ${preview}`);
+        return {
+          content: [{ type: 'text', text: isError ? `Agent failed: ${output}` : output }],
+          details: {
+            agentId: result.id,
+            type: result.type,
+            status: result.status,
+            model: result.model,
+            turns: result.turnCount,
+            toolUses: result.toolUses,
+            usage: result.usage,
+          },
+          isError,
         }
-        if (args.chain.length > 3)
-          text += `\n  ${theme.fg("muted", `... +${args.chain.length - 3} more`)}`;
-        return new Text(text, 0, 0);
-      }
-
-      if (args.tasks && args.tasks.length > 0) {
-        let text =
-          theme.fg("toolTitle", theme.bold("agents ")) +
-          theme.fg("accent", `parallel (${args.tasks.length} tasks)`) +
-          theme.fg("muted", ` [${scope}]`);
-        for (const t of args.tasks.slice(0, 3)) {
-          const preview =
-            t.task.length > 40 ? `${t.task.slice(0, 40)}...` : t.task;
-          text += `\n  ${theme.fg("accent", t.agent)}${theme.fg("dim", ` ${preview}`)}`;
-        }
-        if (args.tasks.length > 3)
-          text += `\n  ${theme.fg("muted", `... +${args.tasks.length - 3} more`)}`;
-        return new Text(text, 0, 0);
-      }
-
-      const agentName = args.agent || "...";
-      const preview = args.task
-        ? args.task.length > 60
-          ? `${args.task.slice(0, 60)}...`
-          : args.task
-        : "...";
-      let text =
-        theme.fg("toolTitle", theme.bold("agents ")) +
-        theme.fg("accent", agentName) +
-        theme.fg("muted", ` [${scope}]`);
-      text += `\n  ${theme.fg("dim", preview)}`;
-      return new Text(text, 0, 0);
-    },
-
-    renderResult(
-      result: {
-        content: Array<{ type: string; text?: string }>;
-        details?: AgentsDetails;
-      },
-      { expanded }: { expanded: boolean },
-      theme: any,
-      _context: any,
-    ) {
-      const details = result.details;
-      if (!details || details.results.length === 0) {
-        const text = result.content[0];
-        return new Text(
-          text?.type === "text" ? text.text : "(no output)",
-          0,
-          0,
-        );
-      }
-
-      const mdTheme = getMarkdownTheme();
-
-      const renderDisplayItems = (
-        items: DisplayItem[],
-        limit?: number,
-      ) => {
-        const toShow = limit ? items.slice(-limit) : items;
-        const skipped =
-          limit && items.length > limit ? items.length - limit : 0;
-        let text = "";
-        if (skipped > 0)
-          text += theme.fg("muted", `... ${skipped} earlier items\n`);
-        for (const item of toShow) {
-          if (item.type === "text") {
-            const preview = expanded
-              ? item.text
-              : item.text.split("\n").slice(0, 3).join("\n");
-            text += `${theme.fg("toolOutput", preview)}\n`;
-          } else {
-            text += `${theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme))}\n`;
-          }
-        }
-        return text.trimEnd();
-      };
-
-      const aggregateUsage = (results: SingleResult[]) => {
-        const total = {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          cost: 0,
-          turns: 0,
-        };
-        for (const r of results) {
-          total.input += r.usage.input;
-          total.output += r.usage.output;
-          total.cacheRead += r.usage.cacheRead;
-          total.cacheWrite += r.usage.cacheWrite;
-          total.cost += r.usage.cost;
-          total.turns += r.usage.turns;
-        }
-        return total;
-      };
-
-      // Single / Dispatch single result
-      if (
-        (details.mode === "single" || details.mode === "dispatch") &&
-        details.results.length === 1
-      ) {
-        const r = details.results[0];
-        const isError = isFailedResult(r);
-        const icon = isError
-          ? theme.fg("error", "✗")
-          : theme.fg("success", "✓");
-        const displayItems = getDisplayItems(r.messages);
-        const finalOutput = getFinalOutput(r.messages);
-
-        if (expanded) {
-          const container = new Container();
-          let header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
-          if (isError && r.stopReason)
-            header += ` ${theme.fg("error", `[${r.stopReason}]`)}`;
-          container.addChild(new Text(header, 0, 0));
-          if (isError && r.errorMessage)
-            container.addChild(
-              new Text(
-                theme.fg("error", `Error: ${r.errorMessage}`),
-                0,
-                0,
-              ),
-            );
-          container.addChild(new Spacer(1));
-          container.addChild(
-            new Text(theme.fg("muted", "─── Task ───"), 0, 0),
-          );
-          container.addChild(new Text(theme.fg("dim", r.task), 0, 0));
-          container.addChild(new Spacer(1));
-          container.addChild(
-            new Text(theme.fg("muted", "─── Output ───"), 0, 0),
-          );
-          if (displayItems.length === 0 && !finalOutput) {
-            container.addChild(
-              new Text(theme.fg("muted", "(no output)"), 0, 0),
-            );
-          } else {
-            for (const item of displayItems) {
-              if (item.type === "toolCall")
-                container.addChild(
-                  new Text(
-                    theme.fg("muted", "→ ") +
-                      formatToolCall(
-                        item.name,
-                        item.args,
-                        theme.fg.bind(theme),
-                      ),
-                    0,
-                    0,
-                  ),
-                );
-            }
-            if (finalOutput) {
-              container.addChild(new Spacer(1));
-              container.addChild(
-                new Markdown(finalOutput.trim(), 0, 0, mdTheme),
-              );
-            }
-          }
-          const usageStr = formatUsageStats(r.usage, r.model);
-          if (usageStr) {
-            container.addChild(new Spacer(1));
-            container.addChild(
-              new Text(theme.fg("dim", usageStr), 0, 0),
-            );
-          }
-          return container;
-        }
-
-        let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
-        if (isError && r.stopReason)
-          text += ` ${theme.fg("error", `[${r.stopReason}]`)}`;
-        if (isError && r.errorMessage)
-          text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
-        else if (displayItems.length === 0)
-          text += `\n${theme.fg("muted", "(no output)")}`;
-        else {
-          text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
-          if (displayItems.length > COLLAPSED_ITEM_COUNT)
-            text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
-        }
-        const usageStr = formatUsageStats(r.usage, r.model);
-        if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
-        return new Text(text, 0, 0);
-      }
-
-      // Chain mode
-      if (details.mode === "chain") {
-        const successCount = details.results.filter(
-          (r) => r.exitCode === 0,
-        ).length;
-        const icon =
-          successCount === details.results.length
-            ? theme.fg("success", "✓")
-            : theme.fg("error", "✗");
-
-        if (expanded) {
-          const container = new Container();
-          container.addChild(
-            new Text(
-              icon +
-                " " +
-                theme.fg("toolTitle", theme.bold("chain ")) +
-                theme.fg(
-                  "accent",
-                  `${successCount}/${details.results.length} steps`,
-                ),
-              0,
-              0,
-            ),
-          );
-
-          for (const r of details.results) {
-            const rIcon =
-              r.exitCode === 0
-                ? theme.fg("success", "✓")
-                : theme.fg("error", "✗");
-            const displayItems = getDisplayItems(r.messages);
-            const finalOutput = getFinalOutput(r.messages);
-
-            container.addChild(new Spacer(1));
-            container.addChild(
-              new Text(
-                `${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}`,
-                0,
-                0,
-              ),
-            );
-            container.addChild(
-              new Text(
-                theme.fg("muted", "Task: ") + theme.fg("dim", r.task),
-                0,
-                0,
-              ),
-            );
-
-            for (const item of displayItems) {
-              if (item.type === "toolCall") {
-                container.addChild(
-                  new Text(
-                    theme.fg("muted", "→ ") +
-                      formatToolCall(
-                        item.name,
-                        item.args,
-                        theme.fg.bind(theme),
-                      ),
-                    0,
-                    0,
-                  ),
-                );
-              }
-            }
-
-            if (finalOutput) {
-              container.addChild(new Spacer(1));
-              container.addChild(
-                new Markdown(finalOutput.trim(), 0, 0, mdTheme),
-              );
-            }
-            const stepUsage = formatUsageStats(r.usage, r.model);
-            if (stepUsage)
-              container.addChild(
-                new Text(theme.fg("dim", stepUsage), 0, 0),
-              );
-          }
-
-          const usageStr = formatUsageStats(
-            aggregateUsage(details.results),
-          );
-          if (usageStr) {
-            container.addChild(new Spacer(1));
-            container.addChild(
-              new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0),
-            );
-          }
-          return container;
-        }
-
-        let text =
-          icon +
-          " " +
-          theme.fg("toolTitle", theme.bold("chain ")) +
-          theme.fg(
-            "accent",
-            `${successCount}/${details.results.length} steps`,
-          );
-        for (const r of details.results) {
-          const rIcon =
-            r.exitCode === 0
-              ? theme.fg("success", "✓")
-              : theme.fg("error", "✗");
-          const displayItems = getDisplayItems(r.messages);
-          text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}`;
-          if (displayItems.length === 0)
-            text += `\n${theme.fg("muted", "(no output)")}`;
-          else text += `\n${renderDisplayItems(displayItems, 5)}`;
-        }
-        const usageStr = formatUsageStats(
-          aggregateUsage(details.results),
-        );
-        if (usageStr)
-          text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
-        text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
-        return new Text(text, 0, 0);
       }
 
       // Parallel mode
-      if (details.mode === "parallel") {
-        const running = details.results.filter(
-          (r) => r.exitCode === -1,
-        ).length;
-        const successCount = details.results.filter(
-          (r) => r.exitCode !== -1 && !isFailedResult(r),
-        ).length;
-        const failCount = details.results.filter(
-          (r) => r.exitCode !== -1 && isFailedResult(r),
-        ).length;
-        const isRunning = running > 0;
-        const icon = isRunning
-          ? theme.fg("warning", "⏳")
-          : failCount > 0
-            ? theme.fg("warning", "◐")
-            : theme.fg("success", "✓");
-        const status = isRunning
-          ? `${successCount + failCount}/${details.results.length} done, ${running} running`
-          : `${successCount}/${details.results.length} tasks`;
-
-        if (expanded && !isRunning) {
-          const container = new Container();
-          container.addChild(
-            new Text(
-              `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`,
-              0,
-              0,
-            ),
-          );
-
-          for (const r of details.results) {
-            const rIcon = isFailedResult(r)
-              ? theme.fg("error", "✗")
-              : theme.fg("success", "✓");
-            const displayItems = getDisplayItems(r.messages);
-            const finalOutput = getFinalOutput(r.messages);
-
-            container.addChild(new Spacer(1));
-            container.addChild(
-              new Text(
-                `${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}`,
-                0,
-                0,
-              ),
-            );
-            container.addChild(
-              new Text(
-                theme.fg("muted", "Task: ") + theme.fg("dim", r.task),
-                0,
-                0,
-              ),
-            );
-
-            for (const item of displayItems) {
-              if (item.type === "toolCall") {
-                container.addChild(
-                  new Text(
-                    theme.fg("muted", "→ ") +
-                      formatToolCall(
-                        item.name,
-                        item.args,
-                        theme.fg.bind(theme),
-                      ),
-                    0,
-                    0,
-                  ),
-                );
-              }
+      if (params.tasks && params.tasks.length > 0) {
+        // Check disabled types
+        for (const t of params.tasks) {
+          if (disabledAgentTypes.has(t.agent)) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `Agent type "${t.agent}" is disabled. Use /agents enable ${t.agent} to re-enable.`,
+                },
+              ],
+              isError: true,
             }
+          }
+        }
 
-            if (finalOutput) {
-              container.addChild(new Spacer(1));
-              container.addChild(
-                new Markdown(finalOutput.trim(), 0, 0, mdTheme),
-              );
-            }
-            const taskUsage = formatUsageStats(r.usage, r.model);
-            if (taskUsage)
-              container.addChild(
-                new Text(theme.fg("dim", taskUsage), 0, 0),
-              );
+        if (runInBackground) {
+          const ids: string[] = []
+          for (const t of params.tasks) {
+            const id = spawnBackgroundAgent(
+              t.cwd || ctx.cwd,
+              t.agent as AgentTypeName,
+              t.task,
+              {
+                complexity: t.complexity as ComplexityLevel | undefined,
+                model: params.model,
+                signal,
+              },
+            )
+            ids.push(id)
           }
 
-          const usageStr = formatUsageStats(
-            aggregateUsage(details.results),
-          );
-          if (usageStr) {
-            container.addChild(new Spacer(1));
-            container.addChild(
-              new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0),
-            );
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Started ${ids.length} background agents. IDs: ${ids.join(', ')}. Use get_subagent_result to check status.`,
+              },
+            ],
+            details: { agentIds: ids },
           }
-          return container;
         }
 
-        let text = `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`;
-        for (const r of details.results) {
-          const rIcon =
-            r.exitCode === -1
-              ? theme.fg("warning", "⏳")
-              : isFailedResult(r)
-                ? theme.fg("error", "✗")
-                : theme.fg("success", "✓");
-          const displayItems = getDisplayItems(r.messages);
-          text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
-          if (displayItems.length === 0)
-            text += `\n${theme.fg("muted", r.exitCode === -1 ? "(running...)" : "(no output)")}`;
-          else text += `\n${renderDisplayItems(displayItems, 5)}`;
+        // Foreground parallel
+        const allResults: AgentRecord[] = new Array(params.tasks.length)
+
+        const emitUpdate = () => {
+          if (onUpdate) {
+            const done = allResults.filter((r) => r && r.status !== 'running').length
+            const total = params.tasks!.length
+            onUpdate({
+              content: [{ type: 'text', text: `Parallel: ${done}/${total} done...` }],
+              details: { parallel: true, done, total },
+            })
+          }
         }
-        if (!isRunning) {
-          const usageStr = formatUsageStats(
-            aggregateUsage(details.results),
-          );
-          if (usageStr)
-            text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
+
+        const results = await mapWithConcurrencyLimit(
+          params.tasks,
+          4,
+          async (t, index) => {
+            const result = await runSingleAgent(
+              t.cwd || ctx.cwd,
+              t.agent as AgentTypeName,
+              t.task,
+              {
+                complexity: t.complexity as ComplexityLevel | undefined,
+                model: params.model,
+                signal,
+                onUpdate: (record) => {
+                  allResults[index] = record
+                  emitUpdate()
+                },
+              },
+            )
+            allResults[index] = result
+            emitUpdate()
+            return result
+          },
+        )
+
+        const successCount = results.filter((r) => !isFailedResult(r)).length
+        const summaries = results.map((r, i) => {
+          const output = truncateOutput(getResultOutput(r))
+          const status = isFailedResult(r) ? `failed` : 'completed'
+          return `### [${params.tasks![i].agent}] ${status}\n\n${output}`
+        })
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join('\n\n---\n\n')}`,
+            },
+          ],
+          details: {
+            parallel: true,
+            results: results.map((r) => ({
+              agentId: r.id,
+              type: r.type,
+              status: r.status,
+              turns: r.turnCount,
+              usage: r.usage,
+            })),
+          },
         }
-        if (!expanded)
-          text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
-        return new Text(text, 0, 0);
       }
 
-      const text = result.content[0];
-      return new Text(
-        text?.type === "text" ? text.text : "(no output)",
-        0,
-        0,
-      );
+      return {
+        content: [{ type: 'text', text: 'Invalid parameters. Provide agent+task or tasks[].' }],
+      }
     },
-  });
+
+    renderCall(args: any, theme: any) {
+      const text =
+        theme.fg('toolTitle', theme.bold('Agent ')) +
+        (args.tasks
+          ? theme.fg('accent', `parallel (${args.tasks.length} tasks)`)
+          : args.run_in_background
+            ? theme.fg('warning', `${args.agent || 'agent'} (background)`)
+            : theme.fg('accent', args.agent || 'agent'))
+
+      return new Text(text, 0, 0)
+    },
+
+    renderResult(result: any, { expanded }: any, theme: any) {
+      const text = result.content[0]
+      if (!text) return new Text('(no output)', 0, 0)
+
+      return new Text(text.type === 'text' ? text.text : '(no output)', 0, 0)
+    },
+  })
+
+  // ===== Tool: get_subagent_result =====
+  pi.registerTool({
+    name: 'get_subagent_result',
+    label: 'Get Subagent Result',
+    description:
+      'Check the status and retrieve results from a background sub-agent started with Agent(run_in_background=true). Optionally wait for completion.',
+    parameters: Type.Object({
+      agent_id: Type.String({ description: 'Agent ID returned by Agent tool' }),
+      wait: Type.Optional(
+        Type.Boolean({
+          description: 'If true, wait for the agent to complete before returning',
+          default: false,
+        }),
+      ),
+      verbose: Type.Optional(
+        Type.Boolean({
+          description: 'If true, include full message history',
+          default: false,
+        }),
+      ),
+    }),
+
+    async execute(_toolCallId, params) {
+      const { agent_id, wait, verbose } = params
+      const record = backgroundAgents.get(agent_id)
+
+      if (!record) {
+        return {
+          content: [{ type: 'text', text: `No agent found with ID: "${agent_id}"` }],
+          isError: true,
+        }
+      }
+
+      if (wait && record.status === 'running') {
+        await new Promise<void>((resolve) => {
+          const check = setInterval(() => {
+            const current = backgroundAgents.get(agent_id)
+            if (current && current.status !== 'running') {
+              clearInterval(check)
+              resolve()
+            }
+          }, 500)
+          setTimeout(() => {
+            clearInterval(check)
+            resolve()
+          }, 5 * 60 * 1000)
+        })
+        const updated = backgroundAgents.get(agent_id)
+        if (updated) {
+          return buildAgentResult(updated, verbose ?? false)
+        }
+        return {
+          content: [{ type: 'text', text: `Agent "${agent_id}" not found after wait.` }],
+          isError: true,
+        }
+      }
+
+      return buildAgentResult(record, verbose ?? false)
+    },
+  })
+
+  function buildAgentResult(record: AgentRecord, verbose: boolean) {
+    const statusIcon =
+      record.status === 'completed'
+        ? '✓'
+        : record.status === 'error'
+          ? '✗'
+          : record.status === 'aborted'
+            ? '⚡'
+            : '⏳'
+
+    const lines: string[] = [
+      `Agent: ${record.description} (${record.type})`,
+      `Status: ${statusIcon} ${record.status}`,
+      `Task: ${record.task}`,
+    ]
+
+    if (record.model) lines.push(`Model: ${record.model}`)
+    if (record.turnCount > 0) lines.push(`Turns: ${record.turnCount}`)
+    if (record.toolUses > 0) lines.push(`Tool uses: ${record.toolUses}`)
+
+    const usageStr = formatUsageStats(record.usage)
+    if (usageStr) lines.push(`Usage: ${usageStr}`)
+
+    if (record.completedAt) {
+      const duration = record.completedAt - record.startedAt
+      lines.push(`Duration: ${duration}ms`)
+    }
+
+    if (record.status === 'completed' && record.result) {
+      lines.push('')
+      lines.push('--- Result ---')
+      lines.push(verbose ? record.result : record.result.slice(0, 2000))
+    }
+
+    if (record.status === 'error' && record.error) {
+      lines.push('')
+      lines.push('--- Error ---')
+      lines.push(record.error)
+    }
+
+    return {
+      content: [{ type: 'text', text: lines.join('\n') }],
+      details: {
+        agentId: record.id,
+        type: record.type,
+        status: record.status,
+        model: record.model,
+        turns: record.turnCount,
+        toolUses: record.toolUses,
+        usage: record.usage,
+        result: record.result,
+        error: record.error,
+        durationMs: record.completedAt ? record.completedAt - record.startedAt : undefined,
+      },
+    }
+  }
+
+  // ===== Tool: steer_subagent =====
+  pi.registerTool({
+    name: 'steer_subagent',
+    label: 'Steer Subagent',
+    description:
+      'Send a steering message to a running background agent. The message will interrupt the agent after its current tool execution and steer its behavior. Only works on running agents.',
+    parameters: Type.Object({
+      agent_id: Type.String({ description: 'Agent ID returned by Agent tool' }),
+      message: Type.String({ description: 'Steering message to send to the agent' }),
+    }),
+
+    async execute(_toolCallId, params) {
+      const { agent_id, message } = params
+      const record = backgroundAgents.get(agent_id)
+
+      if (!record) {
+        return {
+          content: [{ type: 'text', text: `No agent found with ID: "${agent_id}"` }],
+          isError: true,
+        }
+      }
+
+      if (record.status !== 'running') {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Agent "${agent_id}" is not running (status: ${record.status}). Can only steer running agents.`,
+            },
+          ],
+          isError: true,
+        }
+      }
+
+      if (!record.pendingSteers) record.pendingSteers = []
+      record.pendingSteers.push(message)
+      record.steered = true
+
+      if (record.process && record.process.stdin) {
+        try {
+          record.process.stdin.write(`${message}\n`)
+        } catch {
+          // OK — may be closed
+        }
+      }
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Steering message sent to agent "${agent_id}": "${message.slice(0, 200)}"`,
+          },
+        ],
+        details: { agentId: agent_id, steered: true },
+      }
+    },
+  })
 }
