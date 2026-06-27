@@ -1,5 +1,5 @@
 /**
- * Agent discovery and configuration for the subagent extension.
+ * Agent discovery and configuration for the agents extension.
  * Scans user-level (~/.pi/agent/agents/) and project-local (.pi/agents/)
  * directories for markdown files with YAML frontmatter.
  */
