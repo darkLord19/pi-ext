@@ -1,0 +1,17 @@
+{
+  "name": "@pi-ext/agents",
+  "version": "0.1.0",
+  "description": "Specialized agent runners for pi — delegate tasks to scout, planner, reviewer, and worker agents with parallel, chain, and dispatch modes",
+  "keywords": ["pi-package", "agents", "agent-delegation", "subagent"],
+  "license": "MIT",
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
