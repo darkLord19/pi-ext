@@ -1,82 +1,15 @@
 # Agents Extension
 
-Delegate tasks to specialized agents running in isolated `pi` processes. Each agent gets its own context window, model, and tool set.
+Specialized sub-agent system for the [pi coding agent](https://pi.dev). Spawns isolated `pi` processes for focused work — code search, implementation, code review, or general tasks — each with its own context window, model, and tool set.
 
 ## Features
 
-- **Isolated context**: Each agent runs in a separate `pi` process
-- **True parallel spawning**: All parallel tasks run simultaneously with no artificial concurrency limit
-- **Dispatch mode**: Auto-picks the right agent (scout/planner/reviewer/worker) based on your task description
-- **Streaming output**: See progress and tool calls in real-time
-- **Three modes**: Single, Parallel, Chain (with `{previous}` placeholder)
-- **Usage tracking**: Shows turns, tokens, cost, and context per agent
-- **Abort support**: Ctrl+C propagates to kill agent processes
-- **Custom TUI rendering**: Collapsed/expanded views with Markdown output
-
-## Tool Modes
-
-| Mode | Parameter | Description |
-|------|-----------|-------------|
-| **Single** | `{ agent, task }` | One agent, one task |
-| **Parallel** | `{ tasks: [...] }` | Multiple agents run simultaneously |
-| **Chain** | `{ chain: [...] }` | Sequential with `{previous}` placeholder |
-| **Dispatch** | `{ description }` | Auto-picks the best agent |
-
-## Usage
-
-### Single mode
-```
-Use scout to find all authentication code
-```
-
-### Dispatch mode (auto-pick agent)
-```
-Explore the codebase for database models
-```
-
-### Parallel mode
-```
-Run 2 scouts in parallel: one to find models, one to find providers
-```
-
-### Chain mode
-```
-Use a chain: first have scout find the read tool, then have planner suggest improvements
-```
-
-## Sample Agents
-
-| Agent | Purpose | Model | Tools |
-|-------|---------|-------|-------|
-| `scout` | Fast codebase recon | Haiku | read, grep, find, ls, bash |
-| `planner` | Implementation plans | Sonnet | read, grep, find, ls |
-| `reviewer` | Code review | Sonnet | read, grep, find, ls, bash |
-| `worker` | General-purpose | Sonnet | (all default) |
-
-## Workflow Prompts
-
-| Prompt | Flow |
-|--------|------|
-| `/implement <query>` | scout → planner → worker |
-| `/scout-and-plan <query>` | scout → planner |
-| `/implement-and-review <query>` | worker → reviewer → worker |
-
-## Custom Agents
-
-Define your own agents as Markdown files with YAML frontmatter:
-
-```markdown
----
-name: my-agent
-description: What this agent does
-tools: read, grep, find, ls
-model: claude-haiku-4-5
----
-
-System prompt for the agent goes here.
-```
-
-**Location:** `~/.pi/agent/agents/*.md` (user-level) or `.pi/agents/*.md` (project-level)
+- **Four agent types**: explore, implementor, reviewer, general-purpose
+- **Model tiering**: simple tasks get a fast model, complex ones get a powerful one
+- **Three modes**: single agent, parallel agents, background (fire-and-forget)
+- **Background execution**: spawn agents and check results later with `get_subagent_result`
+- **Steering**: send messages to running agents with `steer_subagent`
+- **Interactive management**: `/agents` command for browsing, viewing, editing prompts, enabling/disabling types
 
 ## Installation
 
@@ -84,10 +17,76 @@ System prompt for the agent goes here.
 # From the monorepo root
 pi install ./packages/agents
 
-# Or symlink for development
+# Or symlink for development (hot-reloadable with /reload)
 ln -sf "$PWD/packages/agents" ~/.pi/agent/extensions/agents
 ```
 
-## Security
+## Agent Types
 
-Project-local agents (`.pi/agents/*.md`) are repo-controlled prompts. The extension prompts for confirmation before running them. Set `confirmProjectAgents: false` to disable.
+| Type | Model | Tools | Purpose |
+|------|-------|-------|---------|
+| **explore** | deepseek-v4-flash | read, bash, grep, find, ls | Fast read-only code search |
+| **implementor** | flash / kimi-2.7-code / glm-5.2 | (all) | Implementation with self-review |
+| **reviewer** | minimax-m3 / glm-5.2 | read, bash, grep, find, ls | Code review using explorer sub-agents |
+| **general-purpose** | (parent default) | (all) | Research, data, multi-step tasks |
+
+## Tools
+
+| Tool | Description |
+|------|-------------|
+| **Agent** | Spawn a sub-agent (single / parallel / background) |
+| **get_subagent_result** | Check or retrieve results from a background agent |
+| **steer_subagent** | Send a steering message to a running agent |
+
+## Commands
+
+| Command | Description |
+|---------|-------------|
+| `/agents` | Interactive browser — navigate types, view details, edit prompts, toggle enable/disable |
+| `/agents status` | Text overview of all types, running and recent agents |
+| `/agents running` | List currently running background agents |
+| `/agents view <id>` | Show agent conversation and result in the widget |
+| `/agents stop <id>` | Stop a running agent |
+| `/agents enable <type>` | Enable a disabled agent type |
+| `/agents disable <type>` | Disable an agent type |
+| `/agents edit <type>` | Edit an agent's system prompt (session only) |
+| `/agents prompt <type>` | View an agent's system prompt in the widget |
+
+## Usage Examples
+
+### Single mode
+```
+Use explore to find all authentication-related files
+```
+
+### Parallel mode
+```
+Run 2 explorers in parallel: one to find models, one to find routes
+```
+
+### Background mode
+```
+Start a background reviewer, then check results later
+```
+
+### Interactive management
+```
+/agents           — browse types, view/edit prompts
+/agents running   — see what's running
+```
+
+## Architecture
+
+```
+packages/agents/
+├── package.json      # pi package manifest
+├── index.ts          # Extension entry — tools (Agent, get_subagent_result, steer_subagent) + /agents command
+├── agents.ts         # Agent configs: explore, implementor, reviewer, general-purpose
+├── runner.ts         # Spawns pi subprocesses per agent, streams JSON events
+├── types.ts          # TypeScript type definitions
+└── README.md
+```
+
+## License
+
+MIT
