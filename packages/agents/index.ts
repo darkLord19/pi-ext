@@ -617,7 +617,7 @@ const AgentParams = Type.Object({
 
 export default function (pi: ExtensionAPI) {
   // ── /agent command — list available agents ──
-  pi.registerCommand("agent", {
+  pi.registerCommand("agents", {
     description: "List available agents and their capabilities",
     handler: async (_args, ctx) => {
       const discovery = discoverAgents(ctx.cwd, "user");
@@ -635,10 +635,10 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // ── agent tool — registered for the LLM ──
+  // ── agents tool — registered for the LLM ──
   pi.registerTool({
-    name: "agent",
-    label: "Agent",
+    name: "agents",
+    label: "Agents",
     description: [
       "Delegate work to specialized agents running in isolated pi processes.",
       "MODES:",
@@ -650,7 +650,7 @@ export default function (pi: ExtensionAPI) {
     ].join("\n"),
     promptSnippet: "Delegate work to specialized agents (scout, planner, reviewer, worker)",
     promptGuidelines: [
-      "Use the agent tool to delegate independent work to specialized sub-agents — this keeps your context focused.",
+      "Use the agents tool to delegate independent work to specialized sub-agents — this keeps your context focused.",
       "For codebase exploration, dispatch a scout. For planning, dispatch a planner. For code review, dispatch a reviewer. For implementation, dispatch a worker.",
       "Use parallel mode (tasks array) for truly independent sub-tasks that can run concurrently.",
       "Use chain mode for multi-step workflows where each step depends on the previous one.",
@@ -1056,7 +1056,7 @@ export default function (pi: ExtensionAPI) {
         const preview =
           desc.length > 60 ? `${desc.slice(0, 60)}...` : desc;
         let text =
-          theme.fg("toolTitle", theme.bold("agent ")) +
+          theme.fg("toolTitle", theme.bold("agents ")) +
           theme.fg("warning", "dispatch") +
           theme.fg("muted", ` [${scope}]`);
         text += `\n  ${theme.fg("dim", preview)}`;
@@ -1065,7 +1065,7 @@ export default function (pi: ExtensionAPI) {
 
       if (args.chain && args.chain.length > 0) {
         let text =
-          theme.fg("toolTitle", theme.bold("agent ")) +
+          theme.fg("toolTitle", theme.bold("agents ")) +
           theme.fg("accent", `chain (${args.chain.length} steps)`) +
           theme.fg("muted", ` [${scope}]`);
         for (let i = 0; i < Math.min(args.chain.length, 3); i++) {
@@ -1089,7 +1089,7 @@ export default function (pi: ExtensionAPI) {
 
       if (args.tasks && args.tasks.length > 0) {
         let text =
-          theme.fg("toolTitle", theme.bold("agent ")) +
+          theme.fg("toolTitle", theme.bold("agents ")) +
           theme.fg("accent", `parallel (${args.tasks.length} tasks)`) +
           theme.fg("muted", ` [${scope}]`);
         for (const t of args.tasks.slice(0, 3)) {
@@ -1109,7 +1109,7 @@ export default function (pi: ExtensionAPI) {
           : args.task
         : "...";
       let text =
-        theme.fg("toolTitle", theme.bold("agent ")) +
+        theme.fg("toolTitle", theme.bold("agents ")) +
         theme.fg("accent", agentName) +
         theme.fg("muted", ` [${scope}]`);
       text += `\n  ${theme.fg("dim", preview)}`;
